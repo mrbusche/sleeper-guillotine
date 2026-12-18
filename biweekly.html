@@ -190,9 +190,7 @@
 
           if (!allPlayersData) allPlayersData = resolvedPlayers;
 
-          const playoffWeekStart = league?.settings?.playoff_week_start || 15;
-          const lastRegularWeek = Math.max(1, playoffWeekStart - 1);
-          const currentWeek = Math.min(getCurrentNFLWeek(), lastRegularWeek);
+          const currentWeek = getCurrentNFLWeek();
           // Only load/show the current two-week block (Weeks 1-2, 3-4, etc.), not prior periods.
           const periodStartWeek = currentWeek % 2 === 0 ? currentWeek - 1 : currentWeek;
           const weeksInPeriod = Array.from({ length: currentWeek - periodStartWeek + 1 }, (_, i) => periodStartWeek + i);
