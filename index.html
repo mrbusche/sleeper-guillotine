@@ -47,7 +47,6 @@
       <header class="mb-6">
         <h1 class="text-3xl font-bold text-gray-900 md:text-4xl">Sleeper Guillotine League Viewer</h1>
         <p class="text-lg text-gray-600">Enter your league ID and a week to see all rosters and points.</p>
-        <p class="text-sm text-gray-600">Lineups are optimized for each week using current rosters, not historical lineups.</p>
       </header>
 
       <div class="mb-8 rounded-lg bg-white p-6 shadow-md">
@@ -239,7 +238,7 @@
             fetchData(`${API_BASE}/league/${leagueId}/users`, { signal }),
           ]);
 
-          // 3. Fetch Stats, Projections, and Schedule in Parallel
+          // 3. Fetch weekly data in parallel
           const season = leagueData.season;
           setLoading(true, `Fetching ${weekLabel} stats & projections...`);
 
@@ -247,12 +246,14 @@
             Promise.all(
               weeks.map(async (weekNumber) => {
                 const espnScheduleUrl = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=${ESPN_REGULAR_SEASON_TYPE}&dates=${season}&week=${weekNumber}`;
-                const [stats, projections, schedule] = await Promise.all([
+                const [stats, projections, schedule, matchups] = await Promise.all([
                   fetchData(`${API_BASE}/stats/nfl/regular/${season}/${weekNumber}`, { signal }),
                   fetchData(`${API_BASE}/projections/nfl/regular/${season}/${weekNumber}`, { signal }),
                   fetchData(espnScheduleUrl, { signal }),
+                  weeks.length > 1 ? fetchData(`${API_BASE}/league/${leagueId}/matchups/${weekNumber}`, { signal }) : null,
                 ]);
-                return { week: weekNumber, stats, projections, scheduleMap: processSchedule(schedule) };
+                const rosterSnapshots = matchups ? new Map(matchups.map((matchup) => [matchup.roster_id, matchup.players])) : null;
+                return { week: weekNumber, stats, projections, scheduleMap: processSchedule(schedule), rosterSnapshots };
               }),
             ),
             playersPromise, // Ensure players are loaded before we proceed
@@ -373,8 +374,13 @@
             continue;
           }
 
-          const lineups = weeklyData.map(({ week, stats, projections, scheduleMap }) => {
-            const playersInfo = players
+          const lineups = weeklyData.map(({ week, stats, projections, scheduleMap, rosterSnapshots }) => {
+            const weeklyPlayers = rosterSnapshots ? rosterSnapshots.get(roster_id) : players;
+            if (!Array.isArray(weeklyPlayers)) {
+              return { week, teamTotalPoints: null, teamActualTotal: null, playersInfo: [] };
+            }
+
+            const playersInfo = weeklyPlayers
               .map((playerId) => {
                 const playerDetails = allPlayers[playerId];
                 if (!playerDetails) return null;
@@ -453,14 +459,18 @@
 
           allTeamData.push({
             owner,
-            teamTotalPoints: lineups.reduce((sum, lineup) => sum + lineup.teamTotalPoints, 0),
-            teamActualTotal: lineups.reduce((sum, lineup) => sum + lineup.teamActualTotal, 0),
+            teamTotalPoints: lineups.some((lineup) => lineup.teamTotalPoints === null)
+              ? null
+              : lineups.reduce((sum, lineup) => sum + lineup.teamTotalPoints, 0),
+            teamActualTotal: lineups.some((lineup) => lineup.teamActualTotal === null)
+              ? null
+              : lineups.reduce((sum, lineup) => sum + lineup.teamActualTotal, 0),
             lineups,
           });
         }
 
         // Sort teams by Total Points Ascending (Lowest score first for Guillotine)
-        allTeamData.sort((a, b) => a.teamTotalPoints - b.teamTotalPoints);
+        allTeamData.sort((a, b) => (a.teamTotalPoints ?? Infinity) - (b.teamTotalPoints ?? Infinity));
 
         // Render Active Teams
         const teamCards = allTeamData.map((team) =>
@@ -519,7 +529,7 @@
       // Generate HTML string instead of DOM nodes for performance with innerHTML
       function createTeamCardHTML(owner, totalProjected, totalActual, lineups) {
         // Check for perfect match (Projected == Actual) with no active games
-        const totalsMatch = totalProjected.toFixed(2) === totalActual.toFixed(2);
+        const totalsMatch = totalProjected !== null && totalActual !== null && totalProjected.toFixed(2) === totalActual.toFixed(2);
         const anyGameInProgress = lineups.some((lineup) => lineup.playersInfo.some((p) => p.gameStatus === 'inprogress'));
 
         const checkIcon =
@@ -533,6 +543,9 @@
 
         const lineupsHTML = lineups
           .map((lineup) => {
+            if (lineup.teamTotalPoints === null) {
+              return `<div class="mt-4 text-sm text-gray-500"><span class="font-semibold">Week ${lineup.week}</span> &mdash; Weekly roster unavailable</div>`;
+            }
             const playersList = lineup.playersInfo
               .map((p) => {
                 const inProgressBadge = p.gameStatus === 'inprogress' ? '🚧' : '';
@@ -574,11 +587,11 @@
               <div class="mt-2 flex items-center justify-between">
                 <div class="flex space-x-6">
                   <div>
-                    <p class="text-2xl font-bold text-blue-600">${numberFormatter.format(totalProjected)}</p>
+                    <p class="text-2xl font-bold text-blue-600">${totalProjected === null ? 'Unavailable' : numberFormatter.format(totalProjected)}</p>
                     <p class="text-xs text-gray-500 uppercase tracking-wide">Projected</p>
                   </div>
                   <div>
-                    <p class="text-2xl font-bold text-gray-800">${numberFormatter.format(totalActual)}</p>
+                    <p class="text-2xl font-bold text-gray-800">${totalActual === null ? 'Unavailable' : numberFormatter.format(totalActual)}</p>
                     <p class="text-xs text-gray-500 uppercase tracking-wide">Actual</p>
                   </div>
                 </div>
