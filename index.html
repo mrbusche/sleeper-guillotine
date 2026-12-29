@@ -61,15 +61,29 @@
             />
           </div>
           <div>
-            <label for="week" class="mb-1 block text-sm font-medium text-gray-700">Week</label>
-            <input
-              type="number"
-              id="week"
-              value="1"
-              min="1"
-              max="18"
-              class="w-full rounded-md border border-gray-300 p-2 shadow-sm focus:border-blue-500 focus:ring-blue-500"
-            />
+            <label for="week" class="mb-1 block text-sm font-medium text-gray-700">Week or combined weeks</label>
+            <select id="week" class="w-full rounded-md border border-gray-300 p-2 shadow-sm focus:border-blue-500 focus:ring-blue-500">
+              <option value="1">Week 1</option>
+              <option value="2">Week 2</option>
+              <option value="3">Week 3</option>
+              <option value="4">Week 4</option>
+              <option value="5">Week 5</option>
+              <option value="6">Week 6</option>
+              <option value="7">Week 7</option>
+              <option value="8">Week 8</option>
+              <option value="9">Week 9</option>
+              <option value="10">Week 10</option>
+              <option value="11">Week 11</option>
+              <option value="12">Week 12</option>
+              <option value="13">Week 13</option>
+              <option value="14">Week 14</option>
+              <option value="15">Week 15</option>
+              <option value="16">Week 16</option>
+              <option value="17">Week 17</option>
+              <option value="18">Week 18</option>
+              <option value="15-16">Weeks 15 + 16</option>
+              <option value="16-17">Weeks 16 + 17</option>
+            </select>
           </div>
           <div class="flex items-end">
             <button
@@ -163,6 +177,11 @@
 
         const urlParams = new URLSearchParams(window.location.search);
         const leagueIdParam = urlParams.get('leagueId');
+        const weekParam = urlParams.get('week');
+
+        if (Array.from(weekInput.options).some((option) => option.value === weekParam)) {
+          weekInput.value = weekParam;
+        }
 
         if (leagueIdParam) {
           leagueIdInput.value = leagueIdParam;
@@ -175,15 +194,18 @@
       async function handleFetchData() {
         const leagueId = leagueIdInput.value.trim();
         const week = weekInput.value;
+        const weeks = week.split('-').map(Number);
+        const weekLabel = weeks.length === 1 ? `Week ${weeks[0]}` : `Weeks ${weeks.join(' + ')}`;
 
         if (!leagueId || !week) {
           showMessage('Please enter both a League ID and a Week.', true);
           return;
         }
 
-        // Update URL with leagueId
+        // Update URL with the current selections
         const url = new URL(window.location);
         url.searchParams.set('leagueId', leagueId);
+        url.searchParams.set('week', week);
         window.history.pushState({}, '', url);
 
         // Cancel previous pending requests
@@ -216,28 +238,33 @@
             fetchData(`${API_BASE}/league/${leagueId}/users`, { signal }),
           ]);
 
-          // 3. Fetch Stats, Projections, and Schedule in Parallel
+          // 3. Fetch weekly data in parallel
           const season = leagueData.season;
-          setLoading(true, `Fetching Week ${week} stats & projections...`);
+          setLoading(true, `Fetching ${weekLabel} stats & projections...`);
 
-          const espnScheduleUrl = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=${ESPN_REGULAR_SEASON_TYPE}&week=${week}`;
-
-          const [weeklyStats, weeklyProjections, espnScheduleData, resolvedPlayers] = await Promise.all([
-            fetchData(`${API_BASE}/stats/nfl/regular/${season}/${week}`, { signal }),
-            fetchData(`${API_BASE}/projections/nfl/regular/${season}/${week}`, { signal }),
-            fetchData(espnScheduleUrl, { signal }),
+          const [weeklyData, resolvedPlayers] = await Promise.all([
+            Promise.all(
+              weeks.map(async (weekNumber) => {
+                const espnScheduleUrl = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=${ESPN_REGULAR_SEASON_TYPE}&dates=${season}&week=${weekNumber}`;
+                const [stats, projections, schedule, matchups] = await Promise.all([
+                  fetchData(`${API_BASE}/stats/nfl/regular/${season}/${weekNumber}`, { signal }),
+                  fetchData(`${API_BASE}/projections/nfl/regular/${season}/${weekNumber}`, { signal }),
+                  fetchData(espnScheduleUrl, { signal }),
+                  weeks.length > 1 ? fetchData(`${API_BASE}/league/${leagueId}/matchups/${weekNumber}`, { signal }) : null,
+                ]);
+                const rosterSnapshots = matchups ? new Map(matchups.map((matchup) => [matchup.roster_id, matchup.players])) : null;
+                return { week: weekNumber, stats, projections, scheduleMap: processSchedule(schedule), rosterSnapshots };
+              }),
+            ),
             playersPromise, // Ensure players are loaded before we proceed
           ]);
 
           // Update global cache
           if (!allPlayersData) allPlayersData = resolvedPlayers;
 
-          // 4. Process Schedule
-          const scheduleMap = processSchedule(espnScheduleData);
-
-          // 5. Render
+          // 4. Render
           setLoading(true, 'Rendering...');
-          processAndRender(leagueData, leagueRosters, leagueUsers, weeklyStats, weeklyProjections, scheduleMap, allPlayersData, week);
+          processAndRender(leagueData, leagueRosters, leagueUsers, weeklyData, allPlayersData, weekLabel);
         } catch (error) {
           if (error.name === 'AbortError') {
             console.log('Fetch aborted');
@@ -322,9 +349,9 @@
         return remainingSeconds / NFL_REGULATION_SECONDS;
       }
 
-      function processAndRender(league, rosters, users, stats, projections, scheduleMap, allPlayers, week) {
+      function processAndRender(league, rosters, users, weeklyData, allPlayers, weekLabel) {
         leagueNameEl.textContent = league.name;
-        leagueDetailsEl.textContent = `${league.season} Season | Week ${week} | ${league.total_rosters} Teams`;
+        leagueDetailsEl.textContent = `${league.season} Season | ${weekLabel} | ${league.total_rosters} Teams`;
         leagueInfoDiv.classList.remove('hidden');
 
         const scoringKey = getScoringKey(league.scoring_settings);
@@ -347,85 +374,107 @@
             continue;
           }
 
-          const playersInfo = players
-            .map((playerId) => {
-              const playerDetails = allPlayers[playerId];
-              if (!playerDetails) return null;
+          const lineups = weeklyData.map(({ week, stats, projections, scheduleMap, rosterSnapshots }) => {
+            const weeklyPlayers = rosterSnapshots ? rosterSnapshots.get(roster_id) : players;
+            if (!Array.isArray(weeklyPlayers)) {
+              return { week, teamTotalPoints: null, teamActualTotal: null, playersInfo: [] };
+            }
 
-              const { full_name, first_name, last_name, position, injury_status, team: playerTeam } = playerDetails;
-              const playerName = full_name || `${first_name} ${last_name}`;
-              const espnTeam = playerTeam ? convertTeamAbbr(playerTeam) : null;
-              const gameInfo = scheduleMap[espnTeam] || {
-                status: 'none',
-                opponent: null,
-                isHome: false,
-              };
+            const playersInfo = weeklyPlayers
+              .map((playerId) => {
+                const playerDetails = allPlayers[playerId];
+                if (!playerDetails) return null;
 
-              // Determine Points
-              const actualPoints = stats[playerId]?.[scoringKey] ?? 0;
-              const projectedPoints = projections[playerId]?.[scoringKey] ?? 0;
+                const { full_name, first_name, last_name, position, injury_status, team: playerTeam } = playerDetails;
+                const playerName = full_name || `${first_name} ${last_name}`;
+                const espnTeam = playerTeam ? convertTeamAbbr(playerTeam) : null;
+                const gameInfo = scheduleMap[espnTeam] || {
+                  status: 'none',
+                  opponent: null,
+                  isHome: false,
+                };
 
-              // Use the remaining share of a player's full-game projection while their game is in progress.
-              let displayPoints = 0;
-              let isProjected = false;
+                // Determine Points
+                const actualPoints = stats[playerId]?.[scoringKey] ?? 0;
+                const projectedPoints = projections[playerId]?.[scoringKey] ?? 0;
 
-              if (gameInfo.status === 'none' || gameInfo.status === 'pre_game') {
-                displayPoints = projectedPoints;
-                isProjected = true;
-              } else if (gameInfo.status === 'inprogress') {
-                const remainingFraction = getRemainingGameFraction(gameInfo.period, gameInfo.clock);
-                displayPoints = actualPoints + projectedPoints * remainingFraction;
-              } else {
-                displayPoints = actualPoints;
-              }
+                // Use the remaining share of a player's full-game projection while their game is in progress.
+                let displayPoints = 0;
+                let isProjected = false;
 
-              const opponentDisplay = gameInfo.opponent ? (gameInfo.isHome ? `vs ${gameInfo.opponent}` : `@ ${gameInfo.opponent}`) : 'BYE';
+                if (gameInfo.status === 'none' || gameInfo.status === 'pre_game') {
+                  displayPoints = projectedPoints;
+                  isProjected = true;
+                } else if (gameInfo.status === 'inprogress') {
+                  const remainingFraction = getRemainingGameFraction(gameInfo.period, gameInfo.clock);
+                  displayPoints = actualPoints + projectedPoints * remainingFraction;
+                } else {
+                  displayPoints = actualPoints;
+                }
 
-              return {
-                playerId,
-                name: playerName,
-                position,
-                playerTeam,
-                opponent: opponentDisplay,
-                points: displayPoints,
-                actualPoints,
-                projectedPoints,
-                isProjected,
-                isStarter: false,
-                gameStatus: gameInfo.status,
-                injuryStatus: injury_status,
-              };
-            })
-            .filter(Boolean); // Remove nulls
+                const opponentDisplay = gameInfo.opponent
+                  ? gameInfo.isHome
+                    ? `vs ${gameInfo.opponent}`
+                    : `@ ${gameInfo.opponent}`
+                  : 'BYE';
 
-          // Optimal Calculations
-          const { totalScore: teamProjectedTotal, optimalStarters, orderedStarters } = calculateOptimalScore(playersInfo, 'points');
-          const { totalScore: teamActualTotal } = calculateOptimalScore(playersInfo, 'actualPoints');
+                return {
+                  playerId,
+                  name: playerName,
+                  position,
+                  playerTeam,
+                  opponent: opponentDisplay,
+                  points: displayPoints,
+                  actualPoints,
+                  projectedPoints,
+                  isProjected,
+                  isStarter: false,
+                  gameStatus: gameInfo.status,
+                  injuryStatus: injury_status,
+                };
+              })
+              .filter(Boolean); // Remove nulls
 
-          // Mark starters
-          playersInfo.forEach((p) => {
-            if (optimalStarters.has(p.playerId)) p.isStarter = true;
+            // Optimal Calculations
+            const { totalScore: teamProjectedTotal, optimalStarters, orderedStarters } = calculateOptimalScore(playersInfo, 'points');
+            const { totalScore: teamActualTotal } = calculateOptimalScore(playersInfo, 'actualPoints');
+
+            // Mark starters
+            playersInfo.forEach((p) => {
+              if (optimalStarters.has(p.playerId)) p.isStarter = true;
+            });
+
+            // Sort: Starters first, then by points descending.
+            // Using modern toSorted to avoid mutating the original arrays if we were reusing them
+            const nonStarters = playersInfo.filter((p) => !p.isStarter).toSorted((a, b) => b.points - a.points);
+            const sortedPlayersInfo = [...orderedStarters, ...nonStarters];
+
+            return {
+              week,
+              teamTotalPoints: teamProjectedTotal,
+              teamActualTotal,
+              playersInfo: sortedPlayersInfo,
+            };
           });
-
-          // Sort: Starters first, then by points descending.
-          // Using modern toSorted to avoid mutating the original arrays if we were reusing them
-          const nonStarters = playersInfo.filter((p) => !p.isStarter).toSorted((a, b) => b.points - a.points);
-          const sortedPlayersInfo = [...orderedStarters, ...nonStarters];
 
           allTeamData.push({
             owner,
-            teamTotalPoints: teamProjectedTotal,
-            teamActualTotal,
-            playersInfo: sortedPlayersInfo,
+            teamTotalPoints: lineups.some((lineup) => lineup.teamTotalPoints === null)
+              ? null
+              : lineups.reduce((sum, lineup) => sum + lineup.teamTotalPoints, 0),
+            teamActualTotal: lineups.some((lineup) => lineup.teamActualTotal === null)
+              ? null
+              : lineups.reduce((sum, lineup) => sum + lineup.teamActualTotal, 0),
+            lineups,
           });
         }
 
         // Sort teams by Total Points Ascending (Lowest score first for Guillotine)
-        allTeamData.sort((a, b) => a.teamTotalPoints - b.teamTotalPoints);
+        allTeamData.sort((a, b) => (a.teamTotalPoints ?? Infinity) - (b.teamTotalPoints ?? Infinity));
 
         // Render Active Teams
         const teamCards = allTeamData.map((team) =>
-          createTeamCardHTML(team.owner, team.teamTotalPoints, team.teamActualTotal, team.playersInfo),
+          createTeamCardHTML(team.owner, team.teamTotalPoints, team.teamActualTotal, team.lineups),
         );
         // Use replaceChildren for efficient DOM clearing and appending
         resultsDiv.innerHTML = teamCards.join('');
@@ -478,10 +527,10 @@
       }
 
       // Generate HTML string instead of DOM nodes for performance with innerHTML
-      function createTeamCardHTML(owner, totalProjected, totalActual, players) {
+      function createTeamCardHTML(owner, totalProjected, totalActual, lineups) {
         // Check for perfect match (Projected == Actual) with no active games
-        const totalsMatch = totalProjected.toFixed(2) === totalActual.toFixed(2);
-        const anyGameInProgress = players.some((p) => p.gameStatus === 'inprogress');
+        const totalsMatch = totalProjected !== null && totalActual !== null && totalProjected.toFixed(2) === totalActual.toFixed(2);
+        const anyGameInProgress = lineups.some((lineup) => lineup.playersInfo.some((p) => p.gameStatus === 'inprogress'));
 
         const checkIcon =
           totalsMatch && !anyGameInProgress
@@ -492,15 +541,20 @@
              </span>`
             : '';
 
-        const playersList = players
-          .map((p) => {
-            const inProgressBadge = p.gameStatus === 'inprogress' ? '🚧' : '';
-            const injuryBadge = p.injuryStatus === 'Out' ? '🤕' : '';
-            const zeroProjClass = p.projectedPoints === 0 ? 'text-red-600 font-bold' : 'text-gray-500';
-            const rowClass = p.isStarter ? 'font-semibold text-gray-900' : 'text-gray-500';
-            const scoreClass = p.isStarter ? 'text-black' : 'text-gray-500';
+        const lineupsHTML = lineups
+          .map((lineup) => {
+            if (lineup.teamTotalPoints === null) {
+              return `<div class="mt-4 text-sm text-gray-500"><span class="font-semibold">Week ${lineup.week}</span> &mdash; Weekly roster unavailable</div>`;
+            }
+            const playersList = lineup.playersInfo
+              .map((p) => {
+                const inProgressBadge = p.gameStatus === 'inprogress' ? '🚧' : '';
+                const injuryBadge = p.injuryStatus === 'Out' ? '🤕' : '';
+                const zeroProjClass = p.projectedPoints === 0 ? 'text-red-600 font-bold' : 'text-gray-500';
+                const rowClass = p.isStarter ? 'font-semibold text-gray-900' : 'text-gray-500';
+                const scoreClass = p.isStarter ? 'text-black' : 'text-gray-500';
 
-            return `
+                return `
               <li class="flex justify-between items-center py-2 ${rowClass}">
                 <span class="truncate" title="${p.name}">
                   ${p.name} <span class="text-xs uppercase text-gray-400 ml-1">${p.playerTeam || ''} ${p.opponent}</span>
@@ -512,6 +566,17 @@
                   <span class="italic font-normal ${zeroProjClass} ml-1">(${numberFormatter.format(p.projectedPoints)})</span>
                 </span>
               </li>`;
+              })
+              .join('');
+
+            const heading =
+              lineups.length > 1
+                ? `<div class="mt-4 flex items-center justify-between text-sm font-semibold text-gray-500">
+               <span>Week ${lineup.week}</span>
+               <span>Projected ${numberFormatter.format(lineup.teamTotalPoints)} | Actual ${numberFormatter.format(lineup.teamActualTotal)}</span>
+             </div>`
+                : '';
+            return `${heading}<ul class="divide-y divide-gray-200">${playersList}</ul>`;
           })
           .join('');
 
@@ -522,18 +587,18 @@
               <div class="mt-2 flex items-center justify-between">
                 <div class="flex space-x-6">
                   <div>
-                    <p class="text-2xl font-bold text-blue-600">${numberFormatter.format(totalProjected)}</p>
+                    <p class="text-2xl font-bold text-blue-600">${totalProjected === null ? 'Unavailable' : numberFormatter.format(totalProjected)}</p>
                     <p class="text-xs text-gray-500 uppercase tracking-wide">Projected</p>
                   </div>
                   <div>
-                    <p class="text-2xl font-bold text-gray-800">${numberFormatter.format(totalActual)}</p>
+                    <p class="text-2xl font-bold text-gray-800">${totalActual === null ? 'Unavailable' : numberFormatter.format(totalActual)}</p>
                     <p class="text-xs text-gray-500 uppercase tracking-wide">Actual</p>
                   </div>
                 </div>
                 ${checkIcon}
               </div>
             </div>
-            <ul class="divide-y divide-gray-200">${playersList}</ul>
+            ${lineupsHTML}
           </div>`;
       }
 
